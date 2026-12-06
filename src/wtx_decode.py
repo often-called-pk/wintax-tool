@@ -92,7 +92,12 @@ PBX_SIDES = {"PBX_Total_cons_R_Current": ("ADR", "Alternator", "LP_Fuel", "Start
 
 
 def load_members(ztx_path):
-    """Return the decrypted members as {name: bytes}. Check the CRC of each member."""
+    """Return the decrypted members as {name: bytes}. Check the CRC of each member.
+
+    A folder that holds dltable.t04, lap.bin and lapheader.bin (the wtx download layout) is read as is.
+    """
+    if Path(ztx_path).is_dir():
+        return {n: (Path(ztx_path) / n).read_bytes() for n in ("dltable.t04", "lap.bin", "lapheader.bin")}
     # ponytail: loads whole .ztx and lap.bin, stream if > 200 MB
     data = Path(ztx_path).read_bytes()
     members = {}

@@ -7,7 +7,7 @@ Read the team's stored telemetry and download recordings off the Marelli F4 GEN2
 - Decrypts the stored encrypted lap files (`cableData.ztx`).
 - Decodes the 188 channels into per-channel samples with correct rates and scaling. It writes 186 series, because the two power-box byte pairs are merged into combined currents.
 - Exports to MATLAB `.mat` and CSV.
-- Downloads a recording off the ECU over Ethernet (client coded to the captured protocol, validated offline).
+- Downloads every lap off the ECU over Ethernet (client coded to the captured protocol, validated offline).
 
 ## Run the GUI
 
@@ -59,7 +59,7 @@ has Decode and Decrypt.
 python3 -I src/wtx.py decode  <cableData.ztx> [outdir]     # one lap to MAT and CSV
 python3 -I src/wtx.py batch   <Data dir> <outdir>          # decode the whole archive
 python3 -I src/wtx.py decrypt <cableData.ztx> [outdir]     # just decrypt the members
-python3 -I src/wtx.py download <outdir>                    # pull a recording off the ECU
+python3 -I src/wtx.py download <outdir>                    # download every lap on the ECU
 ```
 
 If you omit the output directory, `decode` writes to `./out`. The tool refuses to write inside the data tree, so it never touches your archive.
@@ -68,7 +68,8 @@ If you omit the output directory, `decode` writes to `./out`. The tool refuses t
 
 - A stored lap is `cableData.ztx`, a ZipCrypto ZIP (password `K3z5GjD7`, one key for all 897 laps) holding `dltable.t04` (the channel table), `lap.bin` (the samples), and `lapheader.bin`.
 - `lap.bin` is a chain of 50 ms blocks, each a 32-byte header plus a packed payload. Types are float32, int32, int16, and uint8. Rates run from 200 Hz down to 1 Hz. See `docs/FILE_FORMAT.md`.
-- The download is connected UDP. The ECU beacons its identity on port 30001. The client runs a short control session on port 30000, then receives the data on port 40000 with a lock-step credit per group. See `docs/WIRE_PROTOCOL.md`.
+- The download is connected UDP. The ECU beacons its identity on port 30001. The client runs one control session on port 30000 for each item: the lap directory, the channel table, then each lap file. It receives each item on port 40000 with a lock-step credit for each group. A last session releases the ECU. See `docs/WIRE_PROTOCOL.md`, Phase 6.
+- A download writes `directory.bin` and one folder for each lap under `laps/`. Each lap folder holds `dltable.t04`, `lap.bin` and `lapheader.bin`, the same three files as a stored `cableData.ztx`. `decode` accepts a lap folder in place of a `.ztx`. The GUI Decode accepts the whole download folder.
 
 ## Confidence
 
@@ -77,5 +78,6 @@ The decode is validated by 15 checks: cross-channel identities, rates that match
 ## Limits
 
 - A few channels are left raw, with code notes: the unconfigured CAN receive registers, some GPS auxiliaries that the logger stored truncated, and the power-box status bits.
-- The live download is validated offline against the packet capture, and the control trigger is wired. A live run needs the ECU on the network and your go-ahead, because the trigger writes a setting to the ECU and stops its logger while the download runs. One small wire detail (a trailing credit) could not be tested without the ECU.
-- The live path saves the raw download blob. Turning a live blob into a MAT still needs the blob-to-members split, which is proven only for the stored files. The stored-file path (decrypt then decode) is the fully working route today.
+- The tests compare the multi-file download offline with the packet capture. The client control frames are byte-identical to all 25 sessions of the capture. Lap 2991 from the capture gives the same three files as the stored lap 2991. The multi-file download has not run on a live ECU yet.
+- A live run needs the ECU on the network and your go-ahead. Each session writes a setting to the ECU, and the ECU stops its logger while the download runs.
+- The first live run (2026-12-06) used the old single-session client. It received only the lap directory and no lap data. The multi-file download also requests the lap data.

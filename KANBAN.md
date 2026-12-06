@@ -36,7 +36,7 @@ Status: the app is pilot-ready on branch `feat/app-session-core`. Code, tests, d
 
 ## Backlog
 
-- [ ] **B6** Live download off the ECU. Needs the ECU on the 192.168.111.0/24 network and the user's go-ahead, because the trigger writes a SET to the ECU and stops its logger. One wire detail (a trailing credit) is untested without the ECU. The live blob-to-members split is also not yet built (proven only for the stored files). The GUI download exercises this path for real.
+- [ ] **B6** Live download off the ECU. First live run 2026-12-06 (ECU SRG_1121): the single-session client got only the lap directory. Cause: WinTAX runs one control session per item. Multi-file download built and checked offline against all 25 capture sessions. Lap 2991 from the capture matches the stored members byte for byte. Next: bench-run the multi-file download on the ECU.
 
 ## Channels left raw (with code notes)
 

@@ -72,17 +72,43 @@ def cmd_batch(a):
     return 1 if failed else 0
 
 
+RELEASE_WARNING = "WARNING: the release session failed. The ECU did not confirm that it left the download mode."
+
+
+def print_laps(files):
+    """Print one status line for each lap file of a download."""
+    for f in files:
+        note = {"ok": f"{f['bytes']} bytes", "failed": f.get("error", ""), "skipped": f.get("reason", "")}[f["status"]]
+        print(f"lap {f['fid']} run {f['run']} lap {f['lap']}: {f['status']}, {note}")
+
+
 def cmd_download(a):
+    """Return 1 when a lap failed, a transfer did not end on the end flag, or the release failed."""
     outdir = Path(a.outdir)
     outdir.mkdir(parents=True, exist_ok=True)
     print(f"Note: download needs the ECU on the network at {wtx_client.ECU_IP_DEFAULT}.")
-    print("It first runs the control session: open, set 5000 (one write to the ECU, as WinTAX does), get version, get port.")
-    blob = outdir / "download_raw.bin"
+    print("It downloads every lap that is not overwritten. Each transfer runs its own control session: "
+          "open, set 5000 (one SET to the ECU for each session, as WinTAX does), get version, get port.")
     try:
-        n = wtx_client.download(wtx_client.ECU_IP_DEFAULT, str(blob))
-    except (OSError, wtx_client.ProtocolError) as e:  # no ECU: timeout or unreachable
+        info = wtx_client.download(wtx_client.ECU_IP_DEFAULT, str(outdir))
+    except wtx_client.DownloadError as e:
+        print_laps(e.files)
+        if not e.released:
+            print(RELEASE_WARNING)
+        done = sum(f["status"] == "ok" for f in e.files)
+        sys.exit(f"ERROR: download failed: {e} {done} complete lap(s) are in {outdir / 'laps'}.")
+    except OSError as e:  # the output folder or the socket failed before the first SET
         sys.exit(f"ERROR: download failed: {type(e).__name__}: {e}")
-    print(f"wrote {n} bytes to {blob}")
+    print_laps(info["files"])
+    count = {k: sum(f["status"] == k for f in info["files"]) for k in ("ok", "failed", "skipped")}
+    print(f"wrote {count['ok']} of {info['n_expected']} laps, {info['total_bytes']} bytes, to {outdir} "
+          f"({count['failed']} failed, {count['skipped']} skipped as overwritten)")
+    partial = count["failed"] or not (info["directory_end_flag"] and info["table_end_flag"])
+    if partial:
+        print("WARNING: the download is partial. A lap failed, or the directory or the table did not end on the end flag.")
+    if not info["released"]:
+        print(RELEASE_WARNING)
+    return 1 if partial or not info["released"] else 0
 
 
 def main(argv=None):

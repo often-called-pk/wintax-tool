@@ -49,10 +49,26 @@ on the network, allow it on private networks.
 
 1. Click Download.
 2. Read the message. The download arms the ECU and stops its logger while it runs.
-   Click Yes to continue.
-3. Wait. The progress bar moves and the log shows the data rate. Do not unplug the
-   cable.
-4. The app shows the result when the download finishes.
+   The app downloads every lap on the ECU. Click Yes to continue.
+3. Wait. The status line shows the lap that downloads now, for example "Lap 5 of 30".
+   The log shows the data rate. Do not unplug the cable. Many laps can take a few
+   minutes.
+4. The app shows the result when the download finishes, for example "Downloaded 30 of
+   30 laps".
+
+The app writes each download in a new folder inside the `download` folder of your
+output folder. Each lap gets its own folder in `laps`.
+
+The ECU memory is a ring. New laps write over the oldest laps. The app skips the laps
+that newer laps wrote over, because their data is gone. The result shows the number of
+skipped laps.
+
+If the app shows that the download is partial, some laps did not finish. The app
+continues with the next lap when one lap fails. The laps that finished stay on the
+disk. Keep the log and send it with the zip.
+
+Do not close the app while a download runs. If you close it, the app stops the
+download and releases the ECU first. This can take up to 15 seconds.
 
 ## Step 6 (optional): Decode or decrypt the data
 
@@ -62,7 +78,8 @@ tab is the same box as on the Download tab.
 To decode the data:
 
 1. Click Browse file or Browse folder next to Input.
-2. Pick a `cableData.ztx` file, or a folder that holds lap folders.
+2. Pick a `cableData.ztx` file, or a folder that holds lap folders. To decode a
+   download, pick its folder inside the `download` folder.
 3. Click Decode.
 
 The Decode button turns each file into tables (CSV) and a MATLAB file. The app

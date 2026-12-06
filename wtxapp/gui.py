@@ -26,6 +26,7 @@ CONFIG_PATH = Path.home() / ".wtxapp.json"
 DEFAULTS = {"ecu_ip": wtx_client.ECU_IP_DEFAULT, "input": "", "output": ""}
 LOG_LINES = 5000  # ponytail: the log pane keeps the last 5000 lines. The run log file keeps every line.
 WRAP = 620  # ponytail: fixed pixels. A long status text wraps here, so the window keeps its width.
+CLOSE_WAIT_S = 15  # The window waits this long for a download to release the ECU before it closes.
 
 
 def load_config(path=CONFIG_PATH):
@@ -164,6 +165,9 @@ class App:
         self.busy = False
         self.t0 = 0.0
         self.session = None  # The worker thread sets it. The Tk thread reads it only when no job runs.
+        self.cancel = threading.Event()  # on_close sets it. A download then stops and releases the ECU.
+        self.worker = self.job = None  # The thread and the job function of the last _start
+        self.closing = False
         cfg = load_config()
         self.ip_var, self.in_var, self.out_var = (tk.StringVar(value=cfg[k]) for k in ("ecu_ip", "input", "output"))
         self.status = tk.StringVar(value="The app is ready.")
@@ -273,15 +277,38 @@ class App:
             messagebox.showerror(TITLE, "The output folder does not exist yet.")
 
     def on_close(self):
+        """Close the window. A download that runs gets the cancel event first, so it releases the ECU."""
+        if self.closing:
+            return
+        if self.busy and self.job is _download:
+            if not messagebox.askyesno(TITLE, "A download is still running. The app stops it and releases the ECU "
+                                       f"first. This can take up to {CLOSE_WAIT_S} seconds. Close the app?"):
+                return
+            self.closing = True
+            self.cancel.set()
+            self.status.set("The app releases the ECU, then it closes. Wait.")
+            self._wait_close(time.monotonic() + CLOSE_WAIT_S)
+            return
         if self.busy and not messagebox.askyesno(TITLE, "An operation is still running. Close the app anyway?"):
             return
+        self._destroy()
+
+    def _wait_close(self, deadline):
+        """Destroy the window when the worker thread ends, or at the deadline. The Tk loop runs between the checks."""
+        if self.worker.is_alive() and time.monotonic() < deadline:
+            self.root.after(100, self._wait_close, deadline)
+        else:
+            self._destroy()
+
+    def _destroy(self):
         self.root.after_cancel(self._job)
-        if not self.busy:  # A running job still uses the session. The end of the process stops it.
-            self._close()
+        if self.worker is None or not self.worker.is_alive():
+            self._close()  # A running job still uses the session. The end of the process stops it.
         self.root.destroy()
 
     def _confirm_arm(self):
-        return messagebox.askyesno(TITLE, "This arms the ECU and stops its logger while the download runs. Continue?",
+        return messagebox.askyesno(TITLE, "This arms the ECU and stops its logger while the download runs. "
+                                   "The app downloads every lap that is still in the ECU memory. Continue?",
                                    default=messagebox.NO)
 
     def _inputs(self, need_ip, decode=False, decrypt=False):
@@ -307,7 +334,9 @@ class App:
         self.metrics.set("")
         self.t0 = time.monotonic()
         self._busy(True)  # ponytail: no job queue. The buttons stay disabled while one job runs.
-        threading.Thread(target=self._worker, args=(*found, job), daemon=True).start()
+        self.job = job
+        self.worker = threading.Thread(target=self._worker, args=(*found, job), daemon=True)
+        self.worker.start()
 
     def _worker(self, ip, out, inp, job):
         end, s = {}, None
@@ -335,7 +364,8 @@ class App:
         s = self.session
         if s is None or s.dir != Path(out):
             self._close()
-            s = self.session = RunSession(out, ecu_ip=ip or wtx_client.ECU_IP_DEFAULT, on_event=self.events.put)
+            s = self.session = RunSession(out, ecu_ip=ip or wtx_client.ECU_IP_DEFAULT, on_event=self.events.put,
+                                          cancel=self.cancel)
         else:
             if ip:
                 s.ecu_ip = s.metrics["ecu_ip"] = ip
@@ -361,6 +391,8 @@ class App:
             self._apply(ev)
 
     def _apply(self, ev):
+        if self.closing:  # The status line keeps the close message. The run log file has every event.
+            return
         kind = ev.get("type")
         if kind in ("phase", "done"):
             self.status.set(ev.get("msg", ""))
@@ -368,6 +400,7 @@ class App:
             self._append(ev.get("msg", ""))
         elif kind == "progress":
             self.metrics.set(progress_text(ev, time.monotonic() - self.t0))
+            self.status.set(ev.get("msg", ""))
         elif kind == "error":
             self.status.set(error_text(ev))
         elif kind == "end":

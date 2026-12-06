@@ -8,7 +8,6 @@ import contextlib
 import io
 import json
 import logging
-import os
 import platform
 import re
 import shutil
@@ -34,7 +33,9 @@ from . import __version__  # noqa: E402
 # ponytail: a sample blob is 90 MB and the size is unknown before the SET. Raise the floor if blobs grow.
 MIN_FREE_BYTES = 1 << 30
 # The results zip holds only files with these names. A file that a user put in these folders stays out.
-ZIP_GLOBS = ("logs/wtx_*.log", "logs/run_*.json", "download/download_raw_*.bin", "decoded/**/summary.csv")
+ZIP_GLOBS = ("logs/wtx_*.log", "logs/run_*.json", "download/*/directory.bin",
+             "download/*/laps/*/lap.bin", "download/*/laps/*/lapheader.bin", "download/*/laps/*/dltable.t04",
+             "decoded/**/summary.csv")
 # The hint after a failed download. The cause comes from the exception.
 DOWNLOAD_HINT = "Check the cable, the ECU IP and the ECU power. Close WinTAX if it runs."
 
@@ -71,13 +72,19 @@ class _Forward(logging.Handler):
 
 
 def _lap_jobs(folder, out):
-    """Return (cableData.ztx, output folder) for each lap under a folder.
+    """Return (input, output folder) for each lap under a folder.
 
+    The input is a cableData.ztx file, or a folder that holds lap.bin, dltable.t04 and lapheader.bin (a download).
+    A folder that holds a cableData.ztx file gives one job, for that file.
     A repeated lap name gets a suffix: Lap, Lap_2, Lap_3.
     """
     jobs, used = [], set()
-    for ztx in sorted(folder.rglob("cableData.ztx")):
-        base = ztx.parent.name
+    found = list(folder.rglob("cableData.ztx")) + [
+        p.parent for p in folder.rglob("lap.bin")
+        if (p.parent / "dltable.t04").is_file() and (p.parent / "lapheader.bin").is_file()
+        and not (p.parent / "cableData.ztx").is_file()]
+    for ztx in sorted(found):
+        base = ztx.parent.name if ztx.is_file() else ztx.name
         name, k = base, 1
         while name in used:
             k += 1
@@ -107,10 +114,11 @@ class RunSession:
     Use it as a context manager, or call close() when the run ends.
     """
 
-    def __init__(self, output_dir, ecu_ip=wtx_client.ECU_IP_DEFAULT, on_event=None):
+    def __init__(self, output_dir, ecu_ip=wtx_client.ECU_IP_DEFAULT, on_event=None, cancel=None):
         self.dir = Path(output_dir).resolve()
         self.ecu_ip = ecu_ip
         self.on_event = on_event
+        self.cancel = cancel  # A threading.Event. When it is set, a download stops and releases the ECU.
         self.metrics = {
             "app_version": __version__,
             "os": platform.platform(),
@@ -208,60 +216,93 @@ class RunSession:
 
     # This method sends the SET that arms the ECU (wtx_client.download). Call it on a user action only.
     def download(self):
-        """Download the raw data blob from the ECU. Return the blob path, or None on failure.
+        """Download every lap from the ECU. Return the download folder, or None on failure.
 
-        The ECU sends no end-of-stream flag, so the metrics mark the download as unconfirmed.
+        The client skips a lap that a later lap overwrote. A lap that fails does not stop the other laps.
+        The metrics mark the download as confirmed when every lap that is not skipped is complete, the directory
+        and the table ended on the end flag, and the ECU answered the release. Else they mark it partial.
         The session checks the disk first. A full or unwritable folder stops the call before the SET.
         """
-        blob = self.dir / "download" / f"download_raw_{_stamp()}.bin"
-        box = {}
+        out = self.dir / "download" / _stamp()
+        box = {"bytes": 0, "msg": "Reading the lap list"}
         try:
-            _check_disk(blob.parent)
+            _check_disk(out.parent)
         except OSError as e:
             self._error("The download did not start.", e,
                         "The ECU was not changed. Free some disk space or choose another output folder.")
             return None
 
+        def on_file(i, n, fid, total):
+            box.update(bytes=total, msg=f"Lap {i} of {n}" if fid else "Reading the lap list")
+
         def work():
             try:
-                wtx_client.download(self.ecu_ip, str(blob))
+                box["info"] = wtx_client.download(self.ecu_ip, str(out), on_file=on_file, cancel=self.cancel)
             except Exception as e:  # the calling thread re-raises it below
                 box["exc"] = e
 
-        # The transfer runs in a worker thread, so this thread can poll the blob size.
+        # The transfer runs in a worker thread, so this thread can report progress.
         with self._phase("download"):
             t0 = time.monotonic()
             worker = threading.Thread(target=work, daemon=True)
             worker.start()
-            self._poll(worker, blob)
+            self._poll(worker, box)
             dur = time.monotonic() - t0
+            # The path is relative to the output folder. An absolute path holds the Windows user name.
+            rel = out.relative_to(self.dir).as_posix()
+            files, released = [], None  # None: no release ran, because the download stopped before the first SET
             try:
                 if "exc" in box:
                     raise box["exc"]
-                size, sha = wtx_client._sha256_file(str(blob))
-                if size == 0:
-                    raise RuntimeError("The ECU sent no data.")
+                info = box["info"]
+                files, released = info["files"], info["released"]
+                done = [f for f in files if f["status"] == "ok"]
+                if not done:
+                    raise RuntimeError("The ECU sent no complete lap.")
             except Exception as e:
-                self._error("The download failed.", e, DOWNLOAD_HINT)
+                files, released = getattr(e, "files", files), getattr(e, "released", released)
+                self.metrics["download"] = {"out_dir": rel, "files": files, "released": released}
+                self._log_laps(files, released)
+                done = sum(f.get("status") == "ok" for f in files)
+                self.log.info("%d complete lap(s) are in %s/laps.", done, rel)
+                self._error("The download failed.", e, DOWNLOAD_HINT + (
+                    f" {done} complete lap(s) are in {out / 'laps'}." if done else ""))
                 return None
+            n = info["n_expected"]
+            confirmed = bool(len(done) == n and info["directory_end_flag"] and info["table_end_flag"] and released)
+            size = info["total_bytes"]
             self.metrics["download"] = {
                 # ponytail: bytes over the whole call, idle wait included. Time the last growth if that skews it.
                 "bytes": size, "throughput_bps": size / max(dur, 1e-3),
-                # The path is relative to the output folder. An absolute path holds the Windows user name.
-                "out_file": blob.relative_to(self.dir).as_posix(), "sha256": sha,
-                # ponytail: wtx_client.download gives no clean-end flag. Add a check when the ECU can confirm one.
-                "completeness": "unconfirmed",
+                "out_dir": rel, "files": files, "n_expected": n, "released": released,
+                "completeness": "confirmed" if confirmed else "partial",
             }
-        self.log.info("The download ended: %d bytes, sha256 %s.", size, sha)
-        self.log.warning("The session cannot confirm that the download is complete. "
-                         "The ECU sends no end-of-stream flag, so a download that ends on the idle timeout "
-                         "can be partial. Confirm the data against the ECU.")
-        self._emit({"type": "done", "msg": f"Download complete: {size:,} bytes. Not yet verified against the ECU.",
-                    "path": str(blob)})
+        skipped = sum(f["status"] == "skipped" for f in files)
+        self.log.info("The download ended: %d of %d laps, %d bytes. %d overwritten lap(s) were skipped.",
+                      len(done), n, size, skipped)
+        self._log_laps(files, released)
+        msg = f"Downloaded {len(done)} of {n} laps, {size:,} bytes."
+        if skipped:
+            msg += f" Skipped {skipped} overwritten lap(s)."
+        if not confirmed:
+            self.log.warning("The download can be partial: a lap failed, a transfer ended without the end flag, "
+                             "or the release failed. Confirm the data against the ECU.")
+            msg += " The ECU did not confirm that the data is complete."
+        self._emit({"type": "done", "msg": msg, "path": str(out)})
         self._write_metrics()
-        return str(blob)
+        return str(out)
 
-    def _poll(self, worker, blob):
+    def _log_laps(self, files, released):
+        """Log each lap that failed or was skipped, and a release that failed."""
+        for f in files:
+            if f.get("status") == "failed":
+                self.log.warning("Lap file %s failed (%s). The session has no lap.bin for it.", f["fid"], f.get("error"))
+            elif f.get("status") == "skipped":
+                self.log.info("Lap file %s was skipped (%s).", f["fid"], f.get("reason"))
+        if released is False:
+            self.log.warning("The release session failed. The ECU did not confirm that it left the download mode.")
+
+    def _poll(self, worker, box):
         """Emit a progress event about every 0.2 s until the worker thread ends.
 
         The last event comes after the worker ends. A fast transfer therefore still reports progress.
@@ -271,12 +312,9 @@ class RunSession:
             worker.join(0.2)
             alive = worker.is_alive()
             now = time.monotonic()
-            try:
-                size = os.path.getsize(blob)
-            except OSError:  # The file appears when the transfer starts.
-                size = 0
+            size = box["bytes"]
             rate = (size - last) / max(now - t_last, 1e-3)
-            self._emit({"type": "progress", "msg": f"{size} bytes", "bytes": size, "rate_bps": rate})
+            self._emit({"type": "progress", "msg": box["msg"], "bytes": size, "rate_bps": rate})
             last, t_last = size, now
             if not alive:
                 return

@@ -17,6 +17,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import tkinter
 import zipfile
@@ -42,27 +43,47 @@ REQUIRED_KEYS = {"app_version", "os", "python", "frozen", "ecu_ip", "started", "
                  "status", "phases", "download", "device"}
 
 
-def fake_download(ip, out_path, *args, **kwargs):
-    """Stand-in for wtx_client.download. Write FAKE_N bytes in two steps and return the count."""
-    with open(out_path, "wb") as f:
-        f.write(b"\x5a" * (FAKE_N // 2))
-        f.flush()
-        time.sleep(0.5)  # The progress poll sees the partial file.
-        f.write(b"\xa5" * (FAKE_N - FAKE_N // 2))
-    return FAKE_N
+LAP_NAMES = ("lap.bin", "lapheader.bin", "dltable.t04")
 
 
-def failing_download(ip, out_path, *args, **kwargs):
+def info_of(n_laps, total, flag=True, expected=None, released=True):
+    """Return the summary dict that wtx_client.download returns."""
+    files = [{"fid": 1000 + i, "run": 1, "lap": i, "status": "ok", "bytes": total // n_laps}
+             for i in range(1, n_laps + 1)]
+    return {"files": files, "n_expected": expected or n_laps, "total_bytes": total,
+            "directory_end_flag": flag, "table_end_flag": flag, "released": released}
+
+
+def fake_download(ip, out_dir, on_file=None, *args, **kwargs):
+    """Stand-in for wtx_client.download. Write two lap folders, FAKE_N bytes in all, with a pause between them."""
+    out = Path(out_dir)
+    out.mkdir(parents=True)
+    (out / "directory.bin").write_bytes(b"\x12\x00\x90\x01" * 100)
+    for i in (1, 2):
+        lap = out / "laps" / f"{1000 + i}_run01_lap{i:02d}"
+        lap.mkdir(parents=True)
+        for name in LAP_NAMES:
+            (lap / name).write_bytes(b"\x5a" * 10)
+        if on_file:
+            on_file(i, 2, 1000 + i, i * FAKE_N // 2)
+        time.sleep(0.5)  # The progress poll sees the partial total.
+    return info_of(2, FAKE_N)
+
+
+def failing_download(ip, out_dir, *args, **kwargs):
     """Stand-in for wtx_client.download that fails the control handshake."""
     raise wtx_client.ProtocolError("bad ack for op 0x1")
 
 
-def idle_download(ip, out_path, *args, **kwargs):
-    """Stand-in for wtx_client.download that ends on the idle timeout: all bytes at once, then silence."""
-    with open(out_path, "wb") as f:
-        f.write(b"\x5a" * FAKE_N)
+def idle_download(ip, out_dir, on_file=None, *args, **kwargs):
+    """Stand-in for wtx_client.download where the directory and the table end on the idle timeout, with no end flag.
+
+    All bytes come at once, then silence.
+    """
+    if on_file:
+        on_file(1, 1, 1001, FAKE_N)
     time.sleep(0.7)  # The progress poll sees no growth, so the last rates are 0.0.
-    return FAKE_N
+    return info_of(1, FAKE_N, flag=False)
 
 
 def failing_callback(event):
@@ -96,41 +117,106 @@ def check_download_ok():
     with tempfile.TemporaryDirectory() as tmp:
         with mock.patch.object(wtx_client, "download", fake_download):
             with RunSession(tmp, on_event=events.append) as s:
-                blob = s.download()
+                out = s.download()
         d = s.metrics["download"]
-        assert blob and os.path.isfile(blob), blob
-        assert d["bytes"] == FAKE_N, d
-        assert len(d["sha256"]) == 64 and set(d["sha256"]) <= set("0123456789abcdef"), d
+        assert out and Path(out).is_dir() and Path(out).parent == Path(tmp).resolve() / "download", out
+        assert (Path(out) / "directory.bin").is_file() and (Path(out) / "laps").is_dir(), out
+        assert d["bytes"] == FAKE_N and d["n_expected"] == 2 and len(d["files"]) == 2, d
+        assert d["out_dir"] == "download/" + Path(out).name, d
         assert s.metrics["status"] == "ok", s.metrics
         progress = [e for e in events if e["type"] == "progress"]
         assert progress and progress[-1]["bytes"] == FAKE_N and "rate_bps" in progress[-1], progress
-        assert d["sha256"] == hashlib.sha256(Path(blob).read_bytes()).hexdigest(), d
+        assert progress[-1]["msg"] == "Lap 2 of 2", progress[-1]
         done = [e for e in events if e["type"] == "done"]
-        # The app cannot confirm that the data is complete, so the text must not claim more (I6).
-        assert done and "Not yet verified" in done[-1]["msg"] and "4,096 bytes" in done[-1]["msg"], done
-        assert "finished" not in done[-1]["msg"], done
+        assert done and done[-1]["msg"] == "Downloaded 2 of 2 laps, 4,096 bytes.", done
 
 
 def check_download_completeness():
-    """The ECU sends no end-of-stream flag, so a finished download is never confirmed complete."""
-    events = []
-    with tempfile.TemporaryDirectory() as tmp:
-        with mock.patch.object(wtx_client, "download", fake_download):
-            with RunSession(tmp, on_event=events.append) as s:
-                assert s.download()
-        assert s.metrics["status"] == "ok", s.metrics
-        assert s.metrics["download"]["completeness"] == "unconfirmed", s.metrics
-        run = json.loads(next(Path(tmp, "logs").glob("run_*.json")).read_text(encoding="utf-8"))
-        assert run["download"]["completeness"] == "unconfirmed", run
-        warnings = [e["msg"] for e in events if e["type"] == "log" and e["level"] == "WARNING"]
-        assert any("partial" in m and "Confirm" in m for m in warnings), warnings
-        log_text = next(Path(tmp, "logs").glob("wtx_*.log")).read_text(encoding="utf-8")
-        assert "WARNING" in log_text and "partial" in log_text, log_text
+    """Every requested lap complete, the directory and the table on the end flag, the release answered: confirmed.
+
+    Else partial.
+    """
+    def run(fn):
+        events = []
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(wtx_client, "download", fn):
+                with RunSession(tmp, on_event=events.append) as s:
+                    assert s.download()
+            assert s.metrics["status"] == "ok", s.metrics
+            run_json = json.loads(next(Path(tmp, "logs").glob("run_*.json")).read_text(encoding="utf-8"))
+            log_text = next(Path(tmp, "logs").glob("wtx_*.log")).read_text(encoding="utf-8")
+        assert run_json["download"]["completeness"] == s.metrics["download"]["completeness"], run_json
+        return s.metrics["download"]["completeness"], events, log_text
+
+    kind, events, log_text = run(fake_download)
+    assert kind == "confirmed" and "WARNING" not in log_text, (kind, log_text)
+    assert "did not confirm" not in [e for e in events if e["type"] == "done"][-1]["msg"]
+    kind, events, log_text = run(idle_download)  # no end flag
+    assert kind == "partial", kind
+    warnings = [e["msg"] for e in events if e["type"] == "log" and e["level"] == "WARNING"]
+    assert any("partial" in m and "Confirm" in m for m in warnings), warnings
+    assert "WARNING" in log_text and "partial" in log_text, log_text
+    assert "did not confirm" in [e for e in events if e["type"] == "done"][-1]["msg"]
+    kind, _, _ = run(lambda ip, out_dir, **kw: info_of(2, FAKE_N, expected=3))  # a lap is missing
+    assert kind == "partial", kind
+
+    def one_failed(ip, out_dir, **kw):
+        """Lap 1002 failed and lap 1000 was skipped as overwritten. Only the failed lap makes the download partial."""
+        info = info_of(2, FAKE_N)
+        info["files"][1] = {"fid": 1002, "run": 1, "lap": 2, "status": "failed", "bytes": 0, "error": "ProtocolError: x"}
+        info["files"].insert(0, {"fid": 1000, "run": 1, "lap": 0, "status": "skipped", "bytes": 0, "reason": "overwritten"})
+        return info
+
+    kind, events, log_text = run(one_failed)
+    assert kind == "partial" and "Lap file 1002 failed (ProtocolError: x)" in log_text, (kind, log_text)
+    assert "Lap file 1000 was skipped (overwritten)" in log_text, log_text
+    done = [e for e in events if e["type"] == "done"][-1]["msg"]
+    assert done.startswith("Downloaded 1 of 2 laps") and "Skipped 1 overwritten lap(s)." in done, done
+
+    def skipped_only(ip, out_dir, **kw):
+        info = info_of(2, FAKE_N)
+        info["files"].insert(0, {"fid": 1000, "run": 1, "lap": 0, "status": "skipped", "bytes": 0, "reason": "overwritten"})
+        return info
+
+    kind, _, log_text = run(skipped_only)  # A skipped lap does not make the download partial.
+    assert kind == "confirmed" and "WARNING" not in log_text, (kind, log_text)
+    kind, events, log_text = run(lambda ip, out_dir, **kw: info_of(2, FAKE_N, released=False))
+    assert kind == "partial" and "The release session failed" in log_text, (kind, log_text)
+    assert "did not confirm" in [e for e in events if e["type"] == "done"][-1]["msg"]
     with tempfile.TemporaryDirectory() as tmp:  # A failed download has no completeness to report.
         with mock.patch.object(wtx_client, "download", failing_download):
             with RunSession(tmp) as s:
                 assert s.download() is None
         assert "completeness" not in s.metrics["download"], s.metrics
+
+
+def check_download_partial_failure():
+    """A stop after some laps keeps the lap list, the folder and the release result in the metrics.
+
+    The error event names the folder of the complete laps. The cancel event of the session reaches the client.
+    """
+    got = {}
+
+    def stops(ip, out_dir, **kw):
+        got.update(kw)
+        raise wtx_client.DownloadError("The download stopped at file 1002 after 1 of 3 lap files.",
+                                       info_of(1, 100)["files"], released=False)
+
+    events, cancel = [], threading.Event()
+    with tempfile.TemporaryDirectory() as tmp:
+        with mock.patch.object(wtx_client, "download", stops):
+            with RunSession(tmp, on_event=events.append, cancel=cancel) as s:
+                assert s.download() is None
+        assert got["cancel"] is cancel, got
+        assert s.metrics["status"] == "error" and s.metrics["error"]["type"] == "DownloadError", s.metrics
+        d = s.metrics["download"]
+        assert [f["fid"] for f in d["files"]] == [1001] and d["released"] is False, d
+        assert d["out_dir"].startswith("download/2") and "completeness" not in d, d
+        (err,) = [e for e in events if e["type"] == "error"]
+        laps = str(Path(tmp).resolve() / d["out_dir"] / "laps")
+        assert f"1 complete lap(s) are in {laps}." in err["hint"], err
+        log_text = next(Path(tmp, "logs").glob("wtx_*.log")).read_text(encoding="utf-8")
+        assert "The release session failed" in log_text and f"1 complete lap(s) are in {d['out_dir']}/laps." in log_text
 
 
 def check_download_error():
@@ -149,10 +235,10 @@ def check_download_disk_precheck():
     """I2: a full or unwritable output folder stops Download before the arming SET goes out."""
     sent = []
 
-    def arming_download(ip, out_path, *args, **kwargs):
-        """Stand-in for wtx_client.download. The real call sends the SET before it opens the blob."""
+    def arming_download(ip, out_dir, *args, **kwargs):
+        """Stand-in for wtx_client.download. The real call sends the SET before it opens a file."""
         sent.append(ip)
-        return fake_download(ip, out_path)
+        return fake_download(ip, out_dir)
 
     usage = namedtuple("usage", "total used free")
     with tempfile.TemporaryDirectory() as tmp, mock.patch.object(wtx_client, "download", arming_download):
@@ -206,6 +292,38 @@ def check_decode_real_lap():
             assert out and os.path.isfile(os.path.join(tmp, "decoded", "summary.csv")), out
         assert s.metrics["status"] == "ok", s.metrics
     assert listing(lap_dir) == before, "The input lap folder changed."
+
+
+def check_decode_download_folder():
+    """A download folder decodes every lap. The decoder reads the three member files of each lap folder."""
+    import wtx_decode
+    members = wtx_decode.load_members(TESTLAP)
+    with tempfile.TemporaryDirectory() as tmp:
+        src = Path(tmp, "download", "20260101_000000")
+        for name in ("2991_run201_lap01", "2992_run202_lap01"):
+            lap = src / "laps" / name
+            lap.mkdir(parents=True)
+            for member in LAP_NAMES:
+                (lap / member).write_bytes(members[member])
+        (src / "laps" / "9999_run01_lap01").mkdir()  # no lap.bin: not a lap
+        failed = src / "laps" / "9998_run01_lap02"  # a member is missing: not a lap
+        failed.mkdir()
+        for member in ("lap.bin.part", "lap.bin", "dltable.t04"):
+            (failed / member).write_bytes(b"\x5a" * 10)
+        (src / "directory.bin").write_bytes(b"\x12\x00\x90\x01")
+        before = listing(src)
+        with RunSession(Path(tmp, "session")) as s:
+            out = s.decode(src)
+        assert out and sorted(p.name for p in Path(out).iterdir()) == ["2991_run201_lap01", "2992_run202_lap01"], out
+        assert all((Path(out) / n / "lap_decoded.mat").is_file() for n in ("2991_run201_lap01", "2992_run202_lap01"))
+        assert s.metrics["status"] == "ok" and listing(src) == before, s.metrics
+        # A folder with a cableData.ztx file and the three members gives one job, for the file.
+        both = Path(tmp, "archive", "Lap_1")
+        both.mkdir(parents=True)
+        for member in LAP_NAMES + ("cableData.ztx",):
+            (both / member).write_bytes(b"\x5a" * 10)
+        jobs = session._lap_jobs(Path(tmp, "archive"), Path(tmp, "o"))
+        assert jobs == [(both / "cableData.ztx", Path(tmp, "o", "Lap_1"))], jobs
 
 
 def check_decode_folder_best_effort():
@@ -333,7 +451,9 @@ def check_package_results():
         assert os.path.isfile(zip_path), zip_path
         assert any(n.startswith("logs/wtx_") and n.endswith(".log") for n in names), sorted(names)
         assert any(n.startswith("logs/run_") and n.endswith(".json") for n in names), sorted(names)
-        assert "download/" + Path(blob).name in names, sorted(names)
+        rel = "download/" + Path(blob).name
+        want = {rel + "/directory.bin"} | {f"{rel}/laps/{1000 + i}_run01_lap{i:02d}/{n}" for i in (1, 2) for n in LAP_NAMES}
+        assert want <= names, sorted(want - names)
         assert "decoded/lap/summary.csv" in names and "decoded/summary.csv" in names, sorted(names)
         assert Path(zip_path).name.startswith("wtx_results_192.168.111.254_"), zip_path
 
@@ -362,7 +482,9 @@ def check_package_zip_name():
 def check_package_foreign_files():
     """I4: the zip holds only files that the app wrote. The run record holds paths relative to the output folder."""
     foreign = ["logs/tax_return_2025.pdf", "logs/notes.txt", "download/notes.txt", "download/backup.bin",
-               "download/download_raw_x.txt", "decoded/lap/other.csv"]
+               "download/download_raw_x.txt", "download/20260101_000000/laps/1001_run01_lap01/notes.txt",
+               "download/20260101_000000/table.tmp", "decoded/lap/other.csv",
+               "download/20260101_000000/laps/1001_run01_lap01/lap.bin.part"]  # a partial lap file stays out too
     with tempfile.TemporaryDirectory() as tmp:
         with mock.patch.object(wtx_client, "download", fake_download):
             with RunSession(tmp) as s:
@@ -377,12 +499,14 @@ def check_package_foreign_files():
             (run_name,) = [n for n in names if n.startswith("logs/run_")]
             run_text = zf.read(run_name).decode("utf-8")
         assert not set(foreign) & names, sorted(set(foreign) & names)
-        assert "download/" + Path(blob).name in names and "decoded/lap/summary.csv" in names, sorted(names)
+        rel = "download/" + Path(blob).name
+        assert rel + "/directory.bin" in names and rel + "/laps/1001_run01_lap01/lap.bin" in names, sorted(names)
+        assert "decoded/lap/summary.csv" in names, sorted(names)
         assert any(n.startswith("logs/wtx_") for n in names), sorted(names)
-        out_file = json.loads(run_text)["download"]["out_file"]
-        assert out_file == "download/" + Path(blob).name, out_file  # not absolute: no Windows user name in it
+        out_dir = json.loads(run_text)["download"]["out_dir"]
+        assert out_dir == "download/" + Path(blob).name, out_dir  # not absolute: no Windows user name in it
         assert Path(tmp).name not in run_text, "The run record holds the path of the output folder."
-        assert (Path(tmp) / out_file).is_file()
+        assert (Path(tmp) / out_dir).is_dir()
 
 
 def check_package_failure_leaves_no_zip():
@@ -497,7 +621,7 @@ def make_app(ip, input_path, output):
     """Return an App without a window. The button handlers read three fields. _start records its job and IP."""
     app = App.__new__(App)
     app.ip_var, app.in_var, app.out_var = Field(ip), Field(input_path), Field(output)
-    app.events, app.session = queue.Queue(), None
+    app.events, app.session, app.cancel, app.closing = queue.Queue(), None, threading.Event(), False
     app.started = []
     app._start = lambda label, found, job: app.started.append((job, found[0]))
     return app
@@ -540,6 +664,65 @@ def check_gui_ip_scope():
             assert app.started == expected and not shown, (app.started, shown)
 
 
+class FakeRoot:
+    """Stand-in for the Tk root. It records the after() calls and the destroy."""
+
+    def __init__(self):
+        self.later, self.destroyed = [], False
+
+    def after(self, ms, fn, *args):
+        self.later.append((fn, args))
+
+    def after_cancel(self, job):
+        pass
+
+    def destroy(self):
+        self.destroyed = True
+
+
+def check_gui_close_releases():
+    """A close while a download runs sets the cancel event and waits for the worker. Then the window goes away.
+
+    The worker ends after the client released the ECU. The wait has a deadline.
+    """
+    asked = []
+
+    def closing_app(answer, job=gui._download):
+        """Return an App with a job that runs, after one close request. Set app.stop to end the job."""
+        app = make_app("", "", "")
+        app.root, app.status, app._job, app.busy, app.job = FakeRoot(), Field(), None, True, job
+        app.stop = threading.Event()
+        app.worker = threading.Thread(target=app.stop.wait, args=(10,), daemon=True)
+        app.worker.start()
+        with mock.patch.object(gui.messagebox, "askyesno", lambda title, msg, **kw: asked.append(msg) or answer):
+            app.on_close()
+        return app
+
+    app = closing_app(False)  # The user says No: the download goes on.
+    assert "releases the ECU" in asked[-1] and not app.cancel.is_set() and not app.root.destroyed, asked
+    app.stop.set()
+    app = closing_app(True)
+    assert app.cancel.is_set() and app.closing and not app.root.destroyed, "The window did not wait for the release."
+    app._apply({"type": "progress", "msg": "Lap 2 of 3", "bytes": 1, "rate_bps": 1.0})  # does not replace the close message
+    assert "releases the ECU" in app.status.get(), app.status.get()
+    app.on_close()  # A second close request changes nothing.
+    ((fn, args),) = app.root.later
+    fn(*args)  # The worker still runs and the deadline is not reached: the window waits.
+    assert not app.root.destroyed and len(app.root.later) == 2, app.root.later
+    app.stop.set()
+    app.worker.join(5)
+    fn(*args)  # The worker ended: the window goes away.
+    assert app.root.destroyed and len(app.root.later) == 2
+    app = closing_app(True)  # A worker that does not end: the deadline destroys the window.
+    app._wait_close(time.monotonic() - 1)
+    assert app.root.destroyed and app.worker.is_alive()
+    app.stop.set()
+    # Another job has no ECU to release: the old question, no wait.
+    app = closing_app(True, job=gui._decode)
+    assert "releases the ECU" not in asked[-1] and app.root.destroyed and not app.cancel.is_set(), asked[-1]
+    app.stop.set()
+
+
 def check_gui_arm_dialog():
     """The arming dialog makes No the default button. A stray Enter then does not arm the ECU."""
     seen = {}
@@ -551,6 +734,7 @@ def check_gui_arm_dialog():
     with mock.patch.object(gui.messagebox, "askyesno", ask):
         assert make_app("", "", "")._confirm_arm() is False
     assert seen.get("default") == gui.messagebox.NO and "arms the ECU" in seen["message"], seen
+    assert "every lap" in seen["message"], seen
 
 
 def check_gui_test_job():
@@ -809,10 +993,12 @@ CHECKS = [
     check_session_log_and_metrics,
     check_download_ok,
     check_download_completeness,
+    check_download_partial_failure,
     check_download_error,
     check_download_disk_precheck,
     check_discover,
     check_decode_real_lap,
+    check_decode_download_folder,
     check_decode_folder_best_effort,
     check_decode_refuses_output_inside_input,
     check_decode_file_beside_output,
@@ -830,6 +1016,7 @@ CHECKS = [
     check_gui_field_checks,
     check_gui_beacon_text,
     check_gui_ip_scope,
+    check_gui_close_releases,
     check_gui_arm_dialog,
     check_gui_test_job,
     check_gui_session_reuse,
